@@ -33,10 +33,12 @@ extension Decimal: PostgresDecodable {
     ) throws {
         switch (format, type) {
         case (.binary, .numeric):
-            guard let numeric = PostgresNumeric(buffer: &buffer) else {
+            guard let numeric = PostgresNumeric(buffer: &buffer),
+                  numeric.ndigits >= 0,
+                  let value = Decimal(string: numeric.string) else {
                 throw PostgresDecodingError.Code.failure
             }
-            self = numeric.decimal
+            self = value
         case (.text, .numeric):
             guard let string = buffer.readString(length: buffer.readableBytes), let value = Decimal(string: string) else {
                 throw PostgresDecodingError.Code.failure

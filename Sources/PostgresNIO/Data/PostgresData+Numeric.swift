@@ -158,19 +158,18 @@ public struct PostgresNumeric: CustomStringConvertible, CustomDebugStringConvert
         // Check for any remaining zeroes required before or after decimal point.
         let offset: Int16
         if self.weight > 0 {
-            offset = (self.weight + 1) - self.ndigits
+            offset = self.weight - self.ndigits + 1
         } else if self.weight < 0 {
             offset = abs(self.weight + 1)
         } else {
             offset = 0
         }
         if offset > 0 {
-            for _ in 0..<offset {
-                if self.weight > 0 {
-                    integer = integer + "0000"
-                } else {
-                    fractional = "0000" + fractional
-                }
+            let padding = String(repeating: "0000", count: Int(offset))
+            if self.weight > 0 {
+                integer += padding
+            } else {
+                fractional = padding + fractional
             }
         }
 
