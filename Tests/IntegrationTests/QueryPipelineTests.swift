@@ -185,6 +185,27 @@ private final class QueryWrites: ChannelOutboundHandler {
         }
     }
 
+    @Test func reuseRequiresIdleTransactionAndDrainedReplies() async throws {
+        try await withConnection(options: self.options) { connection in
+            let begin: EventLoopFuture<PostgresQueryResult> = connection.query("BEGIN", logger: .psqlTest)
+            _ = try await begin.get()
+            #expect(try await !connection.waitForReadyForQuery().get())
+            let rollback: EventLoopFuture<PostgresQueryResult> = connection.query("ROLLBACK", logger: .psqlTest)
+            _ = try await rollback.get()
+            #expect(try await connection.waitForReadyForQuery().get())
+            let (query, drained) = try await connection.eventLoop.submit {
+                let query = Self.submit("SELECT 1 FROM pg_sleep(0.01)", on: connection)
+                let handler = try connection.channel.pipeline.syncOperations.handler(type: PostgresChannelHandler.self)
+                handler.cancel()
+                return (query, connection.waitForReadyForQuery())
+            }.get()
+            await #expect(throws: PSQLError.self) { try await query.get() }
+            #expect(try await drained.get())
+            try await connection.close()
+            #expect(try await !connection.waitForReadyForQuery().get())
+        }
+    }
+
     @Test func gracefulCloseDrainsQueue() async throws {
         try await withConnection(options: self.options) { connection in
             let results = (0..<24).map { Self.submit("SELECT \($0)::bigint", on: connection) }

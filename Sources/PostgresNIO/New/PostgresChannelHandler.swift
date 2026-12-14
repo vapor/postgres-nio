@@ -17,6 +17,7 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
     /// The context is captured in `handlerAdded` and released` in `handlerRemoved`
     private var handlerContext: ChannelHandlerContext?
     private var rowStream: PSQLRowStream?
+    private var readyWaiters: [EventLoopPromise<Bool>] = []
     private var decoder: NIOSingleStepByteToMessageProcessor<PostgresBackendMessageDecoder>
     private var encoder: PostgresFrontendMessageEncoder!
     private let configuration: PostgresConnection.InternalConfiguration
@@ -59,6 +60,23 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
 
     func handlerRemoved(context: ChannelHandlerContext) {
         self.handlerContext = nil
+        self.completeReadyWaiters(reusable: false)
+    }
+
+    func waitForReadyForQuery() -> EventLoopFuture<Bool> {
+        self.eventLoop.preconditionInEventLoop()
+        if let status = self.state.readyTransactionState {
+            return self.eventLoop.makeSucceededFuture(status == .idle)
+        }
+        let promise = self.eventLoop.makePromise(of: Bool.self)
+        self.readyWaiters.append(promise)
+        return promise.futureResult
+    }
+
+    private func completeReadyWaiters(reusable: Bool) {
+        let waiters = self.readyWaiters
+        self.readyWaiters.removeAll()
+        for waiter in waiters { waiter.succeed(reusable) }
     }
     
     // MARK: Channel handler incoming
@@ -282,6 +300,11 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         case .cancelQuery(let request):
             self.run(self.state.cancelQuery(request), with: context)
             self.run(self.state.resumePendingWrites(), with: context)
+            // Cancelling the last unsent request under write backpressure can
+            // leave the queue empty without another server ReadyForQuery.
+            if !self.readyWaiters.isEmpty, let status = self.state.readyTransactionState {
+                self.completeReadyWaiters(reusable: status == .idle)
+            }
             self.fillPipeline(context: context)
             return
         case .extendedQuery(let query):
@@ -595,6 +618,9 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
                 return self.run(action, with: context)
             }
         case .fireEventReadyForQuery:
+            if !self.readyWaiters.isEmpty {
+                self.completeReadyWaiters(reusable: self.state.readyTransactionState == .idle)
+            }
             context.fireUserInboundEventTriggered(PSQLEvent.readyForQuery)
         case .closeConnection(let promise):
             if context.channel.isActive {

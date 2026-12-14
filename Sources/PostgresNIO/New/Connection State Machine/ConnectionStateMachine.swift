@@ -173,6 +173,12 @@ struct ConnectionStateMachine {
         self.requireBackendKeyData = requireBackendKeyData
     }
 
+    /// nil while work is outstanding. A ready connection can still be in a transaction.
+    var readyTransactionState: TransactionState? {
+        guard case .readyForQuery(let connection) = self.state, self.taskQueue.isEmpty else { return nil }
+        return connection.transactionState
+    }
+
     enum TLSConfiguration {
         case disable
         case prefer

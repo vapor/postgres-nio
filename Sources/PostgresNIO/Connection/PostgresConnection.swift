@@ -46,6 +46,18 @@ public final class PostgresConnection: Sendable {
         return !self.channel.isActive
     }
 
+    /// Wait for all submitted statements to drain, including cancelled requests.
+    /// Returns true only if PostgreSQL reports an idle transaction state. The caller
+    /// must stop admitting new work while deciding whether to reuse the connection.
+    public func waitForReadyForQuery() -> EventLoopFuture<Bool> {
+        self.eventLoop.flatSubmit {
+            guard self.channel.isActive,
+                let handler = try? self.channel.pipeline.syncOperations.handler(type: PostgresChannelHandler.self)
+            else { return self.eventLoop.makeSucceededFuture(false) }
+            return handler.waitForReadyForQuery()
+        }
+    }
+
     public let id: ID
 
     private let _logger: Logger
