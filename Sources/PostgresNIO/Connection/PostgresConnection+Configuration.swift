@@ -86,6 +86,13 @@ extension PostgresConnection {
             /// If you are not using Amazon RDS Proxy, you should leave this set to `true` (the default).
             public var requireBackendKeyData: Bool
 
+            /// Maximum number of independent queries in flight, including the active query.
+            /// Allowed values are 1...8. The default (1) disables pipelining.
+            /// Only queries explicitly marked with ``PostgresQuery/pipelined()`` may overlap.
+            public var maximumPipelineDepth: Int = 1 {
+                didSet { precondition((1...8).contains(self.maximumPipelineDepth)) }
+            }
+
             /// Additional parameters to send to the server on startup. The name value pairs are added to the initial
             /// startup message that the client sends to the server.
             public var additionalStartupParameters: [(String, String)]

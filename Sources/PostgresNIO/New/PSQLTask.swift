@@ -2,6 +2,7 @@ import Logging
 import NIOCore
 
 enum HandlerTask: Sendable {
+    case cancelQuery(ExtendedQueryContext)
     case extendedQuery(ExtendedQueryContext)
     case closeCommand(CloseCommandContext)
     case startListening(NotificationListener)
@@ -12,6 +13,13 @@ enum HandlerTask: Sendable {
 enum PSQLTask {
     case extendedQuery(ExtendedQueryContext)
     case closeCommand(CloseCommandContext)
+
+    var pipelineQuery: PostgresQuery? {
+        guard case .extendedQuery(let context) = self,
+            case .unnamed(let query, _) = context.query, query.allowsPipelining
+        else { return nil }
+        return query
+    }
 
     func failWithError(_ error: PSQLError) {
         switch self {

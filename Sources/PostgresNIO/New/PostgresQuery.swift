@@ -7,6 +7,23 @@ public struct PostgresQuery: Sendable, Hashable {
     /// The query binds.
     public var binds: PostgresBindings
 
+    private(set) var allowsPipelining = false
+
+    /// Returns a copy that may be sent before earlier independent queries finish.
+    ///
+    /// The connection's `maximumPipelineDepth` must be greater than one. Statements still
+    /// execute in order. Each has its own Sync and an error does not skip later statements.
+    /// Cancelling a caller cannot undo work already sent to the server.
+    ///
+    /// Only mark independent, single statements. Never mark transaction control, COPY,
+    /// or statements that depend on or change session state. The driver does not parse SQL.
+    /// Reserve the connection exclusively for the entire duration of a transaction or session.
+    public func pipelined() -> Self {
+        var query = self
+        query.allowsPipelining = true
+        return query
+    }
+
     /// Creates a query from a SQL string and its binds.
     ///
     /// - Warning: `sql` is recorded on spans as `db.query.text`, see ``PostgresTracingConfiguration/recordsQueryText``.

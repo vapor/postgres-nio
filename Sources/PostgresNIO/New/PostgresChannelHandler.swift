@@ -11,7 +11,7 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
     private let logger: Logger
     private let eventLoop: any EventLoop
     private var state: ConnectionStateMachine
-    
+
     /// A `ChannelHandlerContext` to be used for non channel related events. (for example: More rows needed).
     ///
     /// The context is captured in `handlerAdded` and released` in `handlerRemoved`
@@ -35,7 +35,10 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         logger: Logger,
         configureSSLCallback: ((any Channel, PostgresChannelHandler) throws -> Void)?
     ) {
-        self.state = ConnectionStateMachine(requireBackendKeyData: configuration.options.requireBackendKeyData)
+        self.state = ConnectionStateMachine(
+            requireBackendKeyData: configuration.options.requireBackendKeyData,
+            maximumPipelineDepth: configuration.options.maximumPipelineDepth
+        )
         self.eventLoop = eventLoop
         self.configuration = configuration
         self.configureSSLCallback = configureSSLCallback
@@ -146,6 +149,9 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
             action = self.state.portalSuspendedReceived()
         case .readyForQuery(let transactionState):
             action = self.state.readyForQueryReceived(transactionState)
+            self.run(action, with: context)
+            self.fillPipeline(context: context)
+            return
         case .rowDescription(let rowDescription):
             action = self.state.rowDescriptionReceived(rowDescription)
         case .sslSupported:
@@ -230,8 +236,20 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         case .succeedPromise(let promise):
             promise.succeed()
         }
+        if context.channel.isWritable {
+            self.run(self.state.resumePendingWrites(), with: context)
+            self.fillPipeline(context: context)
+        }
+        context.fireChannelWritabilityChanged()
     }
-    
+
+    private func fillPipeline(context: ChannelHandlerContext) {
+        guard self.configuration.options.maximumPipelineDepth > 1 else { return }
+        while context.channel.isWritable, let query = self.state.nextPipelinedQuery() {
+            self.sendParseDescribeBindExecuteAndSyncMessage(query: query, context: context)
+        }
+    }
+
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         self.logger.trace("User inbound event received", metadata: [
             .userEvent: "\(event)"
@@ -261,8 +279,14 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         switch handlerTask {
         case .closeCommand(let command):
             psqlTask = .closeCommand(command)
+        case .cancelQuery(let request):
+            self.run(self.state.cancelQuery(request), with: context)
+            self.run(self.state.resumePendingWrites(), with: context)
+            self.fillPipeline(context: context)
+            return
         case .extendedQuery(let query):
             psqlTask = .extendedQuery(query)
+            promise?.succeed(())
 
         case .startListening(let listener):
             defer { promise?.succeed(()) }
@@ -318,8 +342,8 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
 
         self.enqueueDataTypeResolutionIfNeeded(for: psqlTask, context: context)
 
-        let action = self.state.enqueue(task: psqlTask)
-        self.run(action, with: context)
+        self.run(self.state.enqueue(task: psqlTask), with: context)
+        self.fillPipeline(context: context)
     }
 
     /// Enqueue a query resolving the OIDs of any bindings that name a type we haven't looked up yet.
@@ -499,6 +523,7 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         case .sendBindExecuteSync(let executeStatement):
             self.sendBindExecuteAndSyncMessage(executeStatement: executeStatement, context: context)
         case .sendParseDescribeBindExecuteSync(let query):
+            precondition(self.rowStream == nil, "Expected to not have an open stream at this point")
             self.sendParseDescribeBindExecuteAndSyncMessage(query: query, context: context)
         case .succeedQuery(let promise, with: let result):
             self.succeedQuery(promise, result: result, context: context)
@@ -607,6 +632,7 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
     // MARK: - Private Methods -
     
     private func connected(context: ChannelHandlerContext) {
+        _ = self.state.channelWritabilityChanged(isWritable: context.channel.isWritable)
         let action = self.state.connected(tls: .init(self.configuration.tls))
         self.run(action, with: context)
     }
@@ -706,7 +732,6 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         query: PostgresQuery,
         context: ChannelHandlerContext
     ) {
-        precondition(self.rowStream == nil, "Expected to not have an open stream at this point")
         let unnamedStatementName = ""
 
         self.encoder.parse(
@@ -718,7 +743,18 @@ final class PostgresChannelHandler: ChannelDuplexHandler, RemovableChannelHandle
         self.encoder.bind(portalName: "", preparedStatementName: unnamedStatementName, bind: query.binds)
         self.encoder.execute(portalName: "")
         self.encoder.sync()
-        context.writeAndFlush(self.wrapOutboundOut(self.encoder.flushBuffer()), promise: nil)
+        let message = self.wrapOutboundOut(self.encoder.flushBuffer())
+        if query.allowsPipelining && self.configuration.options.maximumPipelineDepth > 1 {
+            // After a failed write the server's position in the FIFO is unknown.
+            // Fail the whole pipeline without replaying any potentially executed SQL.
+            let handler = NIOLoopBound(self, eventLoop: context.eventLoop)
+            context.writeAndFlush(message).whenFailure { error in
+                guard let context = handler.value.handlerContext else { return }
+                handler.value.errorCaught(context: context, error: error)
+            }
+        } else {
+            context.writeAndFlush(message, promise: nil)
+        }
     }
 
     private func resolveDataType(_ metadata: PostgresBindings.Metadata) -> PostgresDataType {

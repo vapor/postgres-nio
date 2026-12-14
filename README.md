@@ -154,6 +154,10 @@ While this looks at first glance like a classic case of [SQL injection](https://
 
 Some queries do not receive any rows from the server (most often `INSERT`, `UPDATE`, and `DELETE` queries with no `RETURNING` clause, not to mention most DDL queries). To support this, the [`query(_:logger:)`] method is marked `@discardableResult`, so that the compiler does not issue a warning if the return value is not used. 
 
+#### Pipelining independent queries
+
+Set `config.options.maximumPipelineDepth` to a value from 2 through 8 and use `query.pipelined()` for independent statements submitted concurrently on the same connection. The default depth is 1. Keep transactions and session-specific workflows on an exclusive connection. See [query pipelining](Benchmarks/QueryPipeline.md) for a usage example, cancellation semantics and benchmark results.
+
 ## Security
 
 Please see [SECURITY.md] for details on the security process.

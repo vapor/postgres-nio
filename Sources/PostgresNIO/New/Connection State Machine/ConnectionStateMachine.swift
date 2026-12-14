@@ -153,10 +153,22 @@ struct ConnectionStateMachine {
 
     private var state: State
     private let requireBackendKeyData: Bool
-    private var taskQueue = CircularBuffer<PSQLTask>()
+    private struct QueuedTask {
+        let task: PSQLTask
+        var cancelled = false
+    }
+
+    private var taskQueue = CircularBuffer<QueuedTask>()
+    private let maximumPipelineDepth: Int
+    private var isWritable = true
+    private var activePipelineQuery: ExtendedQueryContext?
+    // The first sentAhead entries have been written, but their replies cannot be
+    // decoded until the active statement's ReadyForQuery. Never reorder this prefix.
+    private var sentAhead = 0
     private var quiescingState: QuiescingState = .notQuiescing
     
-    init(requireBackendKeyData: Bool) {
+    init(requireBackendKeyData: Bool, maximumPipelineDepth: Int = 1) {
+        self.maximumPipelineDepth = maximumPipelineDepth
         self.state = .initialized
         self.requireBackendKeyData = requireBackendKeyData
     }
@@ -210,10 +222,7 @@ struct ConnectionStateMachine {
             // we are already closed, but sometimes an upstream handler might want to close the
             // connection, though it has already been closed by the remote. Typical race condition.
             return .closeConnection(promise)
-        case .readyForQuery:
-            precondition(self.taskQueue.isEmpty, """
-                The state should only be .readyForQuery if there are no more tasks in the queue
-                """)
+        case .readyForQuery where self.taskQueue.isEmpty:
             self.state = .closing(nil)
             return .closeConnection(promise)
         default:
@@ -560,8 +569,9 @@ struct ConnectionStateMachine {
                 return self.closeConnectionAndCleanup(.unexpectedBackendMessage(.readyForQuery(transactionState)))
             }
             
+            self.activePipelineQuery = nil
             connectionContext.transactionState = transactionState
-            
+
             self.state = .readyForQuery(connectionContext)
             return self.executeNextQueryFromQueue()
         case .closeCommand(let closeStateMachine, var connectionContext):
@@ -598,10 +608,14 @@ struct ConnectionStateMachine {
                  .sslHandlerAdded,
                  .sslRequestSent,
                  .waitingToStartAuthentication:
-                self.taskQueue.append(task)
+                self.taskQueue.append(QueuedTask(task: task))
                 return .wait
 
             case .readyForQuery:
+                if !self.taskQueue.isEmpty || self.shouldDeferWrite(task) {
+                    self.taskQueue.append(QueuedTask(task: task))
+                    return .wait
+                }
                 return self.executeTask(task)
 
             case .closing(let error):
@@ -699,7 +713,32 @@ struct ConnectionStateMachine {
         }
     }
 
+    private func shouldDeferWrite(_ task: PSQLTask) -> Bool {
+        !self.isWritable && self.maximumPipelineDepth > 1 && task.pipelineQuery != nil
+    }
+
+    /// Resume a blocked head, including a graceful close after its cancellation.
+    mutating func resumePendingWrites() -> ConnectionAction {
+        guard case .readyForQuery = self.state else { return .wait }
+        if self.taskQueue.isEmpty, case .notQuiescing = self.quiescingState { return .wait }
+        return self.executeNextQueryFromQueue()
+    }
+
+    /// Reserve exactly one more slot before handing the write to NIO. Writability
+    /// can change synchronously while the handler flushes each request.
+    mutating func nextPipelinedQuery() -> PostgresQuery? {
+        guard self.isWritable, self.activePipelineQuery != nil,
+            case .extendedQuery(_, let connection) = self.state, connection.transactionState == .idle,
+            self.sentAhead + 1 < self.maximumPipelineDepth, self.sentAhead < self.taskQueue.count,
+            let query = self.taskQueue[offset: self.sentAhead].task.pipelineQuery
+        else { return nil }
+
+        self.sentAhead += 1
+        return query
+    }
+
     mutating func channelWritabilityChanged(isWritable: Bool) -> ChannelWritabilityChangedAction {
+        self.isWritable = isWritable
         guard case .extendedQuery(var queryState, let connectionContext) = state else {
             return .none
         }
@@ -876,6 +915,25 @@ struct ConnectionStateMachine {
     
     // MARK: Consumer
     
+    /// A queued request can be removed only if it has not reached the wire.
+    /// For an already sent request, fail its consumer now and drain its reply in order.
+    mutating func cancelQuery(_ request: ExtendedQueryContext) -> ConnectionAction {
+        if self.activePipelineQuery === request { return self.cancel() }
+        guard case .unnamed(_, let promise) = request.query,
+            let index = self.taskQueue.firstIndex(where: { entry in
+                guard case .extendedQuery(let other) = entry.task else { return false }
+                return other === request
+            }), !self.taskQueue[index].cancelled
+        else { return .wait }
+
+        if self.taskQueue.distance(from: self.taskQueue.startIndex, to: index) < self.sentAhead {
+            self.taskQueue[index].cancelled = true
+        } else {
+            self.taskQueue.remove(at: index)
+        }
+        return .failQuery(promise, with: .queryCancelled, cleanupContext: nil)
+    }
+
     mutating func cancel() -> ConnectionAction {
         guard case .extendedQuery(var queryState, let connectionContext) = self.state else {
             // We are not in a state in which we can cancel. Do nothing.
@@ -1024,8 +1082,11 @@ struct ConnectionStateMachine {
             preconditionFailure("Only expected to be invoked, if we are readyToQuery")
         }
         
-        if let task = self.taskQueue.popFirst() {
-            return self.executeTask(task)
+        if let first = self.taskQueue.first, self.sentAhead == 0, self.shouldDeferWrite(first.task) {
+            return .wait
+        }
+        if let entry = self.taskQueue.popFirst() {
+            return self.executeTask(entry.task, cancelled: entry.cancelled)
         }
         
         // if we don't have anything left to do and we are quiescing, next we should close
@@ -1037,7 +1098,7 @@ struct ConnectionStateMachine {
         return .fireEventReadyForQuery
     }
     
-    private mutating func executeTask(_ task: PSQLTask) -> ConnectionAction {
+    private mutating func executeTask(_ task: PSQLTask, cancelled: Bool = false) -> ConnectionAction {
         guard case .readyForQuery(let connectionContext) = self.state else {
             preconditionFailure("Only expected to be invoked, if we are readyToQuery")
         }
@@ -1045,9 +1106,15 @@ struct ConnectionStateMachine {
         switch task {
         case .extendedQuery(let queryContext):
             self.state = .modifying // avoid CoW
-            var extendedQuery = ExtendedQueryStateMachine(queryContext: queryContext)
+            self.activePipelineQuery = task.pipelineQuery == nil ? nil : queryContext
+            var extendedQuery = ExtendedQueryStateMachine(queryContext: queryContext, cancelled: cancelled)
             let action = extendedQuery.start()
             self.state = .extendedQuery(extendedQuery, connectionContext)
+            if self.sentAhead > 0 {
+                // Start decoding the next response without sending the statement twice.
+                self.sentAhead -= 1
+                return .wait
+            }
             return self.modify(with: action)
 
         case .closeCommand(let closeContext):
@@ -1105,7 +1172,9 @@ extension ConnectionStateMachine {
     }
     
     mutating func setErrorAndCreateCleanupContext(_ error: PSQLError, closePromise: EventLoopPromise<Void>? = nil) -> ConnectionAction.CleanUpContext {
-        let tasks = Array(self.taskQueue)
+        self.activePipelineQuery = nil
+        self.sentAhead = 0
+        let tasks = self.taskQueue.compactMap { $0.cancelled ? nil : $0.task }
         self.taskQueue.removeAll()
         
         var forwardedPromise: EventLoopPromise<Void>? = nil

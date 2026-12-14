@@ -98,8 +98,8 @@ struct ExtendedQueryStateMachine {
     private var state: State
     private var isCancelled: Bool
     
-    init(queryContext: ExtendedQueryContext) {
-        self.isCancelled = false
+    init(queryContext: ExtendedQueryContext, cancelled: Bool = false) {
+        self.isCancelled = cancelled
         self.state = .initialized(queryContext)
     }
     
@@ -274,6 +274,10 @@ struct ExtendedQueryStateMachine {
     mutating func bindCompleteReceived() -> Action {
         switch self.state {
         case .rowDescriptionReceived(let queryContext, let columns):
+            if self.isCancelled {
+                self.state = .drain(columns)
+                return .wait
+            }
             switch queryContext.query {
             case .unnamed(_, let eventLoopPromise), .executeStatement(_, let eventLoopPromise):
                 return self.avoidingStateMachineCoW { state -> Action in
@@ -357,6 +361,10 @@ struct ExtendedQueryStateMachine {
     mutating func commandCompletedReceived(_ commandTag: String) -> Action {
         switch self.state {
         case .bindCompleteReceived(let context):
+            if self.isCancelled {
+                self.state = .commandComplete(commandTag: commandTag)
+                return .wait
+            }
             switch context.query {
             case .unnamed(_, let eventLoopPromise), .executeStatement(_, let eventLoopPromise):
                 return self.avoidingStateMachineCoW { state -> Action in
@@ -479,6 +487,10 @@ struct ExtendedQueryStateMachine {
             return self.setAndFireError(.unexpectedBackendMessage(.emptyQueryResponse))
         }
 
+        if self.isCancelled {
+            self.state = .emptyQueryResponseReceived
+            return .wait
+        }
         switch queryContext.query {
         case .unnamed(_, let eventLoopPromise),
              .executeStatement(_, let eventLoopPromise):

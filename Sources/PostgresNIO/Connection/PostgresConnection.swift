@@ -307,22 +307,30 @@ public final class PostgresConnection: Sendable {
     // MARK: Query
 
     private func queryStream(_ query: PostgresQuery, logger: Logger) -> EventLoopFuture<PSQLRowStream> {
-        var logger = logger
-        logger[postgresMetadataKey: .connectionID] = "\(self.id)"
         guard query.binds.count <= Int(UInt16.max) else {
             return self.channel.eventLoop.makeFailedFuture(PSQLError(code: .tooManyParameters, query: query))
         }
-
         let promise = self.channel.eventLoop.makePromise(of: PSQLRowStream.self)
+        _ = self.submitQuery(query, logger: logger, promise: promise)
+        return promise.futureResult
+    }
+
+    private func submitQuery(
+        _ query: PostgresQuery, logger: Logger, promise: EventLoopPromise<PSQLRowStream>
+    ) -> ExtendedQueryContext {
+        var logger = logger
+        logger[postgresMetadataKey: .connectionID] = "\(self.id)"
         let context = ExtendedQueryContext(
             query: query,
             logger: logger,
             promise: promise
         )
 
-        self.channel.write(HandlerTask.extendedQuery(context), promise: nil)
-
-        return promise.futureResult
+        // A close can remove the handler between submission and the event-loop write.
+        self.channel.write(HandlerTask.extendedQuery(context)).whenFailure { error in
+            promise.fail(PSQLError.clientClosedConnection(underlying: error))
+        }
+        return context
     }
 
     // MARK: Prepared statements
@@ -517,29 +525,7 @@ extension PostgresConnection {
         file: String = #fileID,
         line: Int = #line
     ) async throws -> PostgresRowSequence {
-        var logger = logger
-        logger[postgresMetadataKey: .connectionID] = "\(self.id)"
-
-        guard query.binds.count <= Int(UInt16.max) else {
-            throw PSQLError(code: .tooManyParameters, query: query, file: file, line: line)
-        }
-        let promise = self.channel.eventLoop.makePromise(of: PSQLRowStream.self)
-        let context = ExtendedQueryContext(
-            query: query,
-            logger: logger,
-            promise: promise
-        )
-
-        self.channel.write(HandlerTask.extendedQuery(context), promise: nil)
-
-        do {
-            return try await promise.futureResult.map({ $0.asyncSequence() }).get()
-        } catch var error as PSQLError {
-            error.file = file
-            error.line = line
-            error.query = query
-            throw error // rethrow with more metadata
-        }
+        try await self.startScopedQuery(query, logger: logger, file: file, line: line)
     }
 
     private func startListen(channel: String) async throws -> (id: Int, stream: PostgresNotificationSequence) {
@@ -846,7 +832,22 @@ extension PostgresConnection {
     @usableFromInline
     func startScopedQuery(_ query: PostgresQuery, logger: Logger, file: String, line: Int) async throws -> PostgresRowSequence {
         do {
-            return try await self.queryStream(query, logger: logger).map { $0.asyncSequence() }.get()
+            guard query.allowsPipelining else {
+                return try await self.queryStream(query, logger: logger).map { $0.asyncSequence() }.get()
+            }
+            try Task.checkCancellation()
+            guard query.binds.count <= Int(UInt16.max) else {
+                throw PSQLError(code: .tooManyParameters, query: query)
+            }
+            let promise = self.eventLoop.makePromise(of: PSQLRowStream.self)
+            let request = self.submitQuery(query, logger: logger, promise: promise)
+            return try await withTaskCancellationHandler {
+                let rows = try await promise.futureResult.map { $0.asyncSequence() }.get()
+                try Task.checkCancellation()
+                return rows
+            } onCancel: {
+                self.channel.write(HandlerTask.cancelQuery(request), promise: nil)
+            }
         } catch var error as PSQLError {
             error.file = file
             error.line = line
