@@ -107,6 +107,12 @@ public final class PostgresClient: Sendable, ServiceLifecycle.Service {
             /// If you are not using Amazon RDS Proxy, you should leave this set to `true` (the default).
             public var requireBackendKeyData: Bool = true
 
+            /// Maximum number of independent queries in flight on a single leased connection (1...8).
+            /// Defaults to 1. Use ``PostgresQuery/pipelined()`` inside a shared connection lease.
+            public var maximumPipelineDepth: Int = 1 {
+                didSet { precondition((1...8).contains(self.maximumPipelineDepth)) }
+            }
+
             /// Additional parameters to send to the server on startup. The name value pairs are added to the initial
             /// startup message that the client sends to the server.
             public var additionalStartupParameters: [(String, String)] = []
