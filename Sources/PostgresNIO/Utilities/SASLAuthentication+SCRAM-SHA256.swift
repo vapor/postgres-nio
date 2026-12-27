@@ -28,7 +28,7 @@ fileprivate extension String {
     }
     
     var encodedAsSaslName: String {
-        return self.replacingOccurrences(of: ",", with: "=2C").replacingOccurrences(of: "=", with: "=3D")
+        return self.replacingOccurrences(of: "=", with: "=3D").replacingOccurrences(of: ",", with: "=2C")
     }
     
     init?(printableAscii: [UInt8]) {
@@ -200,8 +200,8 @@ fileprivate struct SCRAMMessageParser {
             if isGS2Header {
                 return .gm(name + value)
             } else {
-                guard value.count > 0, value.isValidScramValue else { return nil }
-                return .optional(name: CChar(name[0]), value: value)
+                guard let attrName = CChar(exactly: name[0]), value.count > 0, value.isValidScramValue else { return nil }
+                return .optional(name: attrName, value: value)
             }
         }
     }
@@ -453,6 +453,7 @@ fileprivate final class SASLMechanism_SCRAM_SHA256_Common {
         // Validate as `server-first-message` and extract data
         guard incomingAttributes.count >= 3 else { throw SASLAuthenticationError.genericAuthenticationFailure }
         guard case let .r(serverNonce) = incomingAttributes.dropFirst(0).first else { throw SASLAuthenticationError.genericAuthenticationFailure }
+        guard serverNonce.hasPrefix(nonce), serverNonce.count > nonce.count else { throw SASLAuthenticationError.genericAuthenticationFailure }
         guard case let .s(serverSalt) = incomingAttributes.dropFirst(1).first else { throw SASLAuthenticationError.genericAuthenticationFailure }
         guard case let .i(serverIterations) = incomingAttributes.dropFirst(2).first else { throw SASLAuthenticationError.genericAuthenticationFailure }
         
