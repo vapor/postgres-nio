@@ -19,6 +19,9 @@ extension PostgresBackendMessage {
             guard let numColumns = buffer.readInteger(endianness: .big, as: Int16.self) else {
                 throw PSQLPartialDecodingError.expectedAtLeastNRemainingBytes(2, actual: buffer.readableBytes)
             }
+            guard numColumns >= 0 else {
+                throw PSQLPartialDecodingError.integerMustBePositiveOrNull(numColumns)
+            }
             var columnFormatCodes: [Format] = []
             columnFormatCodes.reserveCapacity(Int(numColumns))
 
