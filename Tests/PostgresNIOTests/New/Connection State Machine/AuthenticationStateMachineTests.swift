@@ -159,4 +159,42 @@ import NIOCore
                            .closeConnectionAndCleanup(.init(action: .close, tasks: [], error: .unexpectedBackendMessage(.authentication(message)), closePromise: nil)))
         }
     }
+
+    @Test func testSCRAMSHA256EscapesCommaAndEqualsInUsername() {
+        let mechanism = SASLMechanism.SCRAM.SHA256(username: "a,b=c", password: { "secret" })
+        guard case .continue(let initialBytes?) = mechanism.step(message: nil) else {
+            Issue.record("Expected initial SCRAM client message")
+            return
+        }
+        let initial = String(decoding: initialBytes, as: UTF8.self)
+        #expect(initial.hasPrefix("n,,n=a=2Cb=3Dc,r="))
+    }
+
+    @Test func testSCRAMSHA256RejectsMismatchedOrUnextendedServerNonce() {
+        for serverNonce in ["attacker-forged-nonce", ""] {
+            let mechanism = SASLMechanism.SCRAM.SHA256(username: "user", password: { "secret" })
+            guard case .continue(let initialBytes?) = mechanism.step(message: nil) else {
+                Issue.record("Expected initial SCRAM client message")
+                return
+            }
+            let initial = String(decoding: initialBytes, as: UTF8.self)
+            let clientNonce = String(initial.dropFirst("n,,n=user,r=".count))
+            let chosenNonce = serverNonce.isEmpty ? clientNonce : serverNonce
+            let serverFirst = Array("r=\(chosenNonce),s=QSXCR+Q6sek8bf92,i=4096".utf8)
+            guard case .fail = mechanism.step(message: serverFirst) else {
+                Issue.record("Expected SCRAM authentication to reject server nonce '\(chosenNonce)'")
+                return
+            }
+        }
+    }
+
+    @Test func testSCRAMSHA256RejectsNonASCIIAttributeNameWithoutCrashing() {
+        let mechanism = SASLMechanism.SCRAM.SHA256(username: "user", password: { "secret" })
+        _ = mechanism.step(message: nil)
+        let malicious: [UInt8] = [0x80, 0x3D, 0x61] // "\x80=a"
+        guard case .fail = mechanism.step(message: malicious) else {
+            Issue.record("Expected SCRAM authentication to fail on non-ASCII attribute name")
+            return
+        }
+    }
 }
