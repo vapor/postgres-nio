@@ -34,6 +34,21 @@ import NIOTestUtils
             )
         }
     }
+
+    @Test func testDecodeFailureBecauseOfNegativeColumnCount() {
+        for columnCount: Int16 in [-1, .min] {
+            let buffer = ByteBuffer.backendMessage(id: .dataRow) { buffer in
+                buffer.writeInteger(columnCount, as: Int16.self)
+            }
+
+            #expect(throws: PostgresMessageDecodingError.self) {
+                try ByteToMessageDecoderVerifier.verifyDecoder(
+                    inputOutputPairs: [(buffer, [])],
+                    decoderFactory: { PostgresBackendMessageDecoder(hasAlreadyReceivedBytes: false) }
+                )
+            }
+        }
+    }
     
     @Test func testIteratingElements() {
         let dataRow = DataRow.makeTestDataRow(nil, ByteBuffer(), ByteBuffer(repeating: 5, count: 10))

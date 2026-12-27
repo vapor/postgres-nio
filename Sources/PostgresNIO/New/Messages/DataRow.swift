@@ -17,6 +17,9 @@ struct DataRow: Sendable, PostgresBackendMessage.PayloadDecodable, Hashable {
     
     static func decode(from buffer: inout ByteBuffer) throws -> Self {
         let columnCount = try buffer.throwingReadInteger(as: Int16.self)
+        guard columnCount >= 0 else {
+            throw PSQLPartialDecodingError.integerMustBePositiveOrNull(columnCount)
+        }
         let firstColumnIndex = buffer.readerIndex
         
         for _ in 0..<columnCount {
